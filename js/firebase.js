@@ -7,7 +7,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
 import {
   getFirestore, doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, writeBatch,
-  onSnapshot, query, where, serverTimestamp, arrayUnion,
+  onSnapshot, query, where, serverTimestamp, arrayUnion, disableNetwork, enableNetwork,
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -27,5 +27,5 @@ export const fb = {
   onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut,
   deleteUser, EmailAuthProvider, reauthenticateWithCredential, updatePassword,
   doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, writeBatch, onSnapshot,
-  query, where, serverTimestamp, arrayUnion,
+  query, where, serverTimestamp, arrayUnion, disableNetwork, enableNetwork,
 };

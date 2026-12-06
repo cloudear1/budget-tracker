@@ -1,5 +1,5 @@
 import { auth, db, fb } from './firebase.js';
-import { findCurrency, searchCurrencies, loadRates, convert, fmt } from './currencies.js';
+import { findCurrency, searchCurrencies, loadRates, cachedRates, convert, fmt } from './currencies.js';
 
 // ====================================================================
 // Constants & state
@@ -20,8 +20,11 @@ const DEFAULT_PREFS = {
   sheetMonth: null,        // 'YYYY-MM' shown on the Spreadsheet tab
   histYearView: 'year',    // 'year' | 'month' in History
   open: { profile: true, display: false, admin: false },
+  lowData: false,          // low data mode: nothing sent/received until synced
   updatedAt: 0,
 };
+const LOW_DATA_TABS = ['home', 'add', 'settings'];
+const lowData = () => !!S.prefs.lowData;
 
 const TABS = [
   { id: 'home', label: 'Home', icon: '🏠' },
@@ -142,7 +145,7 @@ function setPref(k, v) {
   if (['theme', 'fontSize', 'bold'].includes(k)) applyDisplay();
   clearTimeout(prefTimer);
   prefTimer = setTimeout(() => {
-    if (S.user && S.profile) fb.updateDoc(fb.doc(db, 'users', S.user.uid), { prefs: S.prefs }).catch(() => {});
+    if (S.user && S.profile && !lowData()) fb.updateDoc(fb.doc(db, 'users', S.user.uid), { prefs: S.prefs }).catch(() => {});
   }, 1500);
 }
 function applyDisplay(p = S.prefs) {
@@ -483,18 +486,31 @@ function startSession(user) {
   S.prefs = mergePrefs(local);
   S.prefsFromDoc = false;
   applyDisplay();
+  if (lowData() && loadCache()?.profile) { startLowDataSession(); return; }
+  if (lowData()) setPref('lowData', false); // nothing cached yet: must load once online
+  fb.enableNetwork(db).catch(() => {});
+  S.rates = cachedRates();
+  loadRates().then(r => { if (r) { S.rates = r; onData(); } });
   renderLoading('Loading your account…');
-  const stuck = setTimeout(() => { if (S.user === user && !S.profile) renderLoading('Still setting up your account…', true); }, 8000);
+  subscribeProfile();
+}
+
+function subscribeProfile() {
+  const user = S.user;
+  S.profile = null;
+  const stuck = setTimeout(() => { if (S.user === user && !S.profile) renderLoading('Still loading… check your internet connection.', true); }, 8000);
 
   sub('profile', fb.onSnapshot(fb.doc(db, 'users', user.uid), snap => {
     if (!snap.exists()) return;
     clearTimeout(stuck);
     const prevGid = S.profile ? S.profile.groupId : undefined;
     S.profile = snap.data();
+    saveCache();
     if (!S.prefsFromDoc) {
       S.prefsFromDoc = true;
       const remote = S.profile.prefs;
-      if (remote && (remote.updatedAt || 0) > (S.prefs.updatedAt || 0)) { S.prefs = mergePrefs(remote); applyDisplay(); }
+      // Low data mode is per device, so it never comes from the account.
+      if (remote && (remote.updatedAt || 0) > (S.prefs.updatedAt || 0)) { S.prefs = mergePrefs(remote, { lowData: S.prefs.lowData }); applyDisplay(); }
     }
     if (S.profile.groupId !== prevGid || !S.shell) attachGroup(S.profile.groupId || null);
     else updateChrome();
@@ -519,6 +535,7 @@ function attachGroup(gid) {
   sub('g:group', fb.onSnapshot(gref, snap => {
     S.group = snap.exists() ? { id: snap.id, ...snap.data() } : null;
     S.loaded.group = true;
+    saveCache();
     ensureEntryListeners();
     onData();
   }, onErr));
@@ -526,6 +543,7 @@ function attachGroup(gid) {
     const t = m => m.joinedAt?.toMillis?.() ?? Number.MAX_SAFE_INTEGER;
     S.members = snap.docs.map(d => ({ uid: d.id, ...d.data() })).sort((a, b) => t(a) - t(b));
     S.loaded.members = true;
+    saveCache();
     onData();
   }, onErr));
   sub('g:holidays', fb.onSnapshot(fb.collection(gref, 'holidays'), snap => {
@@ -538,7 +556,7 @@ const entriesCol = () => fb.collection(db, 'groups', S.gid, 'entries');
 const mapDocs = snap => snap.docs.map(d => ({ id: d.id, ...d.data() }));
 
 function ensureEntryListeners() {
-  if (!S.group) return;
+  if (!S.group || lowData()) return;
   const y = thisYear();
   if (S.year !== y) {
     S.year = y; S.loaded.year = false;
@@ -555,6 +573,223 @@ function ensureEntryListeners() {
       }, e => toast(errMsg(e), 'err')));
     } else unsubAll('g:hol');
   }
+}
+
+// ====================================================================
+// Low data mode: nothing is sent or received. Spending is kept on this
+// device ("pending") until the Sync button is pressed or the mode is off.
+// ====================================================================
+const cacheKey = () => `budget.cache.${S.user.uid}`;
+const pendingKey = () => `budget.pending.${S.user.uid}`;
+
+// Remember the group details needed to work without a connection.
+let cacheTimer;
+function saveCache() {
+  if (!S.user || !S.profile) return;
+  clearTimeout(cacheTimer);
+  cacheTimer = setTimeout(() => {
+    const { prefs, ...profile } = S.profile;
+    const group = S.group && {
+      id: S.group.id, code: S.group.code, mainCurrency: S.group.mainCurrency, timezone: S.group.timezone,
+      activeHoliday: S.group.activeHoliday || null, years: S.group.years || [],
+    };
+    const members = S.members.map(({ joinedAt, ...m }) => m);
+    try { localStorage.setItem(cacheKey(), JSON.stringify({ profile, group, members, savedAt: Date.now() })); } catch { /* storage full */ }
+  }, 300);
+}
+function loadCache() {
+  try { return JSON.parse(localStorage.getItem(cacheKey()) || 'null'); } catch { return null; }
+}
+
+function loadPending() {
+  try { return JSON.parse(localStorage.getItem(pendingKey()) || '[]'); } catch { return []; }
+}
+function savePending(list) { localStorage.setItem(pendingKey(), JSON.stringify(list)); }
+
+const withTimeout = (p, ms, msg) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms))]);
+
+function startLowDataSession() {
+  const c = loadCache();
+  fb.disableNetwork(db).catch(() => {});
+  S.rates = cachedRates();
+  S.profile = c.profile;
+  S.gid = c.profile.groupId || null;
+  S.group = c.group;
+  S.members = c.members || [];
+  S.loaded = { group: true, members: true };
+  if (!LOW_DATA_TABS.includes(S.tab)) S.tab = 'home';
+  renderShell();
+  renderView();
+}
+
+let switching = false;
+async function setLowData(on) {
+  if (switching || on === lowData()) return;
+  switching = true;
+  updateChrome();
+  try {
+    if (on) {
+      if (!S.profile) { toast('Wait until your account has loaded, then try again.', 'err'); return; }
+      saveCache();
+      setPref('lowData', true);
+      unsubAll(); // stop all live updates
+      S.year = null; S.holId = null;
+      await fb.disableNetwork(db).catch(() => {});
+      S.rates = cachedRates();
+      if (!LOW_DATA_TABS.includes(S.tab)) S.tab = 'home';
+      history.replaceState(null, '', `#${S.tab}`);
+      toast('Low data mode on. Nothing is sent until you sync.', 'ok');
+      renderShell();
+      renderView();
+    } else {
+      setPref('lowData', false);
+      await fb.enableNetwork(db).catch(() => {});
+      renderLoading('Syncing…');
+      try {
+        const r = await syncPending({ stayLow: false });
+        toast(r.synced ? `Low data mode off. Synced ${r.synced} entr${r.synced === 1 ? 'y' : 'ies'}.` : 'Low data mode off', 'ok');
+      } catch (e) {
+        toast(`Couldn't sync yet: ${errMsg(e)} Your entries are still saved on this device.`, 'err');
+      }
+      fb.updateDoc(fb.doc(db, 'users', S.user.uid), { prefs: S.prefs }).catch(() => {});
+      loadRates().then(r => { if (r) { S.rates = r; onData(); } });
+      subscribeProfile(); // first snapshot re-attaches the group and live data
+    }
+  } finally {
+    switching = false;
+    updateChrome();
+  }
+}
+
+// Send pending entries to the database. With stayLow, the connection is
+// opened just for this and closed again afterwards.
+async function syncPending({ stayLow }) {
+  const mine = loadPending().filter(p => p.gid === S.gid);
+  if (!mine.length || !S.gid) return { synced: 0, skipped: 0 };
+  await fb.enableNetwork(db).catch(() => {});
+  try {
+    const gsnap = await withTimeout(fb.getDoc(fb.doc(db, 'groups', S.gid)), 20000, "Couldn't reach the server.");
+    const g = { id: gsnap.id, ...gsnap.data() };
+    const main = g.mainCurrency;
+
+    // Skip any that already reached the server (e.g. an earlier sync whose reply was lost).
+    const exists = await Promise.all(mine.map(p => fb.getDoc(fb.doc(entriesCol(), p.id)).then(s => s.exists()).catch(() => false)));
+    const done = new Set(mine.filter((p, i) => exists[i]).map(p => p.id));
+
+    if (mine.some(p => !done.has(p.id) && p.origCur !== main && !(p.rate && p.rateBase === main))) {
+      const r = await loadRates();
+      if (r) S.rates = r;
+    }
+    const me = S.members.find(m => m.uid === S.user.uid);
+    const ready = [];
+    let skipped = 0;
+    for (const p of mine) {
+      if (done.has(p.id)) continue;
+      const rate = p.origCur === main ? 1 : (p.rate && p.rateBase === main ? p.rate : convert(1, p.origCur, main, S.rates?.rates));
+      if (rate == null) { skipped++; continue; }
+      ready.push({ p, rate });
+    }
+    for (let i = 0; i < ready.length; i += 400) {
+      const chunk = ready.slice(i, i + 400);
+      const batch = fb.writeBatch(db);
+      for (const { p, rate } of chunk) {
+        batch.set(fb.doc(entriesCol(), p.id), {
+          cat: p.cat, catName: p.catName, amount: round(p.origAmount * rate), cur: main, origAmount: p.origAmount, origCur: p.origCur, rate,
+          day: p.day, month: p.day.slice(0, 7), year: Number(p.day.slice(0, 4)), holidayId: p.holidayId || null,
+          by: S.user.uid, byName: me?.username || S.profile?.username || '', at: fb.serverTimestamp(), addedOffline: p.addedAt,
+        });
+      }
+      const years = [...new Set(chunk.map(({ p }) => Number(p.day.slice(0, 4))))].filter(y => !(g.years || []).includes(y));
+      if (years.length) batch.update(fb.doc(db, 'groups', S.gid), { years: fb.arrayUnion(...years) });
+      await withTimeout(batch.commit(), 30000, "Couldn't reach the server.");
+      chunk.forEach(({ p }) => done.add(p.id));
+    }
+    savePending(loadPending().filter(p => !done.has(p.id)));
+    localStorage.setItem(`budget.lastSync.${S.user.uid}`, String(Date.now()));
+
+    if (stayLow) {
+      // Refresh the saved group details (permissions, holiday, currency) while connected.
+      const msnap = await withTimeout(fb.getDocs(fb.collection(db, 'groups', S.gid, 'members')), 20000, 'timeout').catch(() => null);
+      S.group = g;
+      if (msnap) S.members = msnap.docs.map(d => ({ uid: d.id, ...d.data() }))
+        .sort((a, b) => (a.joinedAt?.toMillis?.() ?? 0) - (b.joinedAt?.toMillis?.() ?? 0));
+      saveCache();
+    }
+    return { synced: ready.length, skipped };
+  } finally {
+    if (stayLow && lowData()) await fb.disableNetwork(db).catch(() => {});
+  }
+}
+
+function addPending({ cat, catName, origAmount, origCur }) {
+  const main = mainCur();
+  const rate = origCur === main ? 1 : convert(1, origCur, main, S.rates?.rates);
+  const day = today();
+  const hol = S.prefs.mode === 'holiday' ? activeHoliday() : null;
+  const list = loadPending();
+  list.push({
+    id: fb.doc(entriesCol()).id, gid: S.gid, cat, catName, origAmount, origCur,
+    rate: rate ?? null, rateBase: rate != null ? main : null,
+    day, holidayId: hol?.id || null, holidayName: hol?.name || null, addedAt: Date.now(),
+  });
+  savePending(list);
+}
+
+function pendingSummary(list) {
+  const byCur = {};
+  for (const p of list) byCur[p.origCur] = (byCur[p.origCur] || 0) + p.origAmount;
+  const main = mainCur();
+  let total = 0, ok = true;
+  for (const [c, v] of Object.entries(byCur)) {
+    const x = convert(v, c, main, S.rates?.rates);
+    if (x == null) ok = false; else total += x;
+  }
+  return { byCur, total: ok ? total : null, main };
+}
+
+function viewHomeLow() {
+  const t = today();
+  const head = h('div', { class: 'page-head' }, h('h2', null, 'Today'), h('p', { class: 'muted' }, fmtLong(t), ' · ', h('span', { class: 'pill' }, modeLabel())));
+  const list = loadPending().filter(p => p.gid === S.gid);
+  const last = Number(localStorage.getItem(`budget.lastSync.${S.user.uid}`) || 0);
+  const lastTxt = last ? `Last synced ${new Date(last).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : 'Not synced from this device yet';
+
+  const syncBtn = h('button', {
+    class: 'btn primary xl block', disabled: !list.length,
+    onclick: async () => {
+      syncBtn.disabled = true; syncBtn.textContent = 'Syncing…';
+      try {
+        const r = await syncPending({ stayLow: true });
+        toast(`Synced ${r.synced} entr${r.synced === 1 ? 'y' : 'ies'}${r.skipped ? ` (${r.skipped} need an exchange rate; try again later)` : ''}`, 'ok');
+      } catch (e) { toast(`Sync failed: ${errMsg(e)} Nothing was lost.`, 'err'); }
+      renderView();
+    },
+  }, '⟳ Sync now');
+
+  let card;
+  if (!list.length) {
+    card = h('section', { class: 'card empty-state' }, h('div', { class: 'big-ico' }, '✅'),
+      h('h3', null, 'Everything is synced'), h('p', { class: 'muted' }, lastTxt));
+  } else {
+    const s = pendingSummary(list);
+    const remove = id => { savePending(loadPending().filter(p => p.id !== id)); renderView(); };
+    card = h('section', { class: 'card stack' },
+      h('div', { class: 'unsynced' },
+        h('span', { class: 'muted' }, 'Not synced yet'),
+        h('div', { class: 'unsynced-amt' }, Object.entries(s.byCur).map(([c, v]) => h('div', null, fmt(v, c)))),
+        Object.keys(s.byCur).length > 1 || !s.byCur[s.main] ? h('div', { class: 'muted' }, s.total != null ? `≈ ${fmt(s.total, s.main)} in total` : `Converted to ${s.main} when you sync`) : null,
+        h('small', { class: 'muted' }, `${list.length} entr${list.length === 1 ? 'y' : 'ies'} saved on this device · ${lastTxt}`)),
+      h('details', { class: 'pending-list' }, h('summary', null, 'Show entries'),
+        h('ul', null, [...list].reverse().map(p => h('li', null,
+          h('span', null, h('b', null, p.catName), h('small', { class: 'muted' }, ` ${fmtDay(p.day)}${p.holidayName ? ` · ${p.holidayName}` : ''}`)),
+          h('span', { class: p.origAmount < 0 ? 'neg' : '' }, fmt(p.origAmount, p.origCur)),
+          h('button', { class: 'btn small ghost', title: 'Delete this entry', onclick: async () => { if (await ask({ title: 'Delete this entry?', message: `${p.catName}: ${fmt(p.origAmount, p.origCur)}. It hasn't been synced, so it will be gone for good.`, ok: 'Delete', danger: true })) remove(p.id); } }, '✕'))))),
+      syncBtn,
+      h('p', { class: 'hint center' }, 'Syncing uses a little data, then low data mode carries on.'));
+  }
+  return [head, card,
+    h('button', { class: `btn ${list.length ? '' : 'primary'} xl block ${S.prefs.mode === 'holiday' ? 'holiday' : ''}`, style: 'margin-top:1rem', onclick: () => go('add') },
+      S.prefs.mode === 'holiday' ? '+ Add holiday spending' : '+ Add spending')];
 }
 
 // Re-render when data changes, unless the user is typing or a picker is open.
@@ -594,13 +829,17 @@ function renderShell() {
       h('div', { class: 'brand' }, h('span', { class: 'logo' }, '¥'), h('span', { class: 'brand-text' }, 'Family Budget')),
       h('div', { class: 'seg mode', id: 'modeToggle', role: 'group', 'aria-label': 'Tracking mode' },
         modeBtn('yearly', 'Yearly'), modeBtn('holiday', 'Holiday')),
+      h('button', { type: 'button', class: 'lowdata-btn', id: 'lowBtn', title: 'Low data mode', onclick: () => setLowData(!lowData()) },
+        h('span', { class: 'ico', 'aria-hidden': 'true' }), h('span', { class: 'lbl' }, 'Low data')),
       h('button', { class: 'avatar-btn', id: 'avatarBtn', title: 'Settings', onclick: () => go('settings') })),
+    h('div', { class: 'lowdata-bar' }, '📴 Low data mode: nothing is sent or received until you sync.'),
     h('nav', { class: 'tabs', id: 'tabs' },
       TABS.map(t => h('button', { type: 'button', 'data-tab': t.id, onclick: () => go(t.id) },
         h('span', { class: 'ico', 'aria-hidden': 'true' }, t.icon), h('span', { class: 'lbl' }, t.label)))),
     h('main', { id: 'view' }));
   const fromHash = location.hash.slice(1);
   if (TABS.some(t => t.id === fromHash)) S.tab = fromHash;
+  if (lowData() && !LOW_DATA_TABS.includes(S.tab)) S.tab = 'home';
   updateChrome();
 }
 
@@ -611,13 +850,26 @@ function updateChrome() {
     if (b.dataset.mode === 'holiday') b.classList.toggle('live', !!activeHoliday());
   }
   document.body.classList.toggle('holiday-mode', S.prefs.mode === 'holiday');
-  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === S.tab);
+  const low = lowData();
+  document.body.classList.toggle('low-data', low);
+  const lb = $('#lowBtn');
+  if (lb) {
+    lb.classList.toggle('on', low);
+    lb.disabled = switching;
+    lb.setAttribute('aria-pressed', String(low));
+    lb.querySelector('.ico').textContent = low ? '📴' : '📶';
+  }
+  for (const b of document.querySelectorAll('#tabs button')) {
+    b.classList.toggle('on', b.dataset.tab === S.tab);
+    b.hidden = low && !LOW_DATA_TABS.includes(b.dataset.tab);
+  }
   const me = myMember();
   const name = S.profile?.username || '?';
   $('#avatarBtn')?.replaceChildren(avatar(name, me?.photo || S.profile?.photo));
 }
 
 function go(tab) {
+  if (lowData() && !LOW_DATA_TABS.includes(tab)) tab = 'home';
   S.tab = tab;
   if (location.hash.slice(1) !== tab) history.replaceState(null, '', `#${tab}`);
   S.pending = false;
@@ -633,8 +885,12 @@ window.addEventListener('hashchange', () => {
 function renderView() {
   const view = $('#view');
   if (!view) return;
+  if (lowData() && !LOW_DATA_TABS.includes(S.tab)) S.tab = 'home';
   let content;
   if (S.tab === 'settings') content = viewSettings();
+  else if (lowData() && !S.gid) content = h('section', { class: 'card' }, h('h3', null, 'Not in a group'), h('p', { class: 'muted' }, 'Turn off low data mode to join or set up a group.'));
+  else if (lowData() && (!S.group || !myMember())) content = viewNotMember();
+  else if (lowData() && S.tab === 'home') content = viewHomeLow();
   else if (!S.gid) content = viewNoGroup();
   else if (!S.loaded.group || !S.loaded.members) content = h('div', { class: 'loading inline' }, h('div', { class: 'spinner' }));
   else if (!S.group || !myMember()) content = viewNotMember();
@@ -967,11 +1223,13 @@ function viewAdd() {
   const preview = h('p', { class: 'preview muted' });
   const updatePreview = () => {
     const amt = parseAmount(S.addDraft);
-    if (!S.addDraft) { preview.textContent = cur === main ? '' : `Will be converted to ${main} at today's rate.`; return; }
+    const low = lowData() ? ' Saved on this device until you sync.' : '';
+    if (!S.addDraft) { preview.textContent = (cur === main ? '' : `Will be converted to ${main} at today's rate.`) + low; return; }
     if (!(amt > 0)) { preview.textContent = 'Enter a number, e.g. 1200 or 12.50'; return; }
-    if (cur === main) { preview.textContent = ''; return; }
+    if (cur === main) { preview.textContent = low.trim(); return; }
     const c = convert(amt, cur, main, S.rates?.rates);
-    preview.textContent = c == null ? `No exchange rate for ${cur} right now.` : `≈ ${fmt(c, main)} (saved in ${main})`;
+    if (c == null) preview.textContent = lowData() ? `Will be converted to ${main} when you sync.` : `No exchange rate for ${cur} right now.`;
+    else preview.textContent = `≈ ${fmt(c, main)} (saved in ${main})${low}`;
   };
 
   const amount = h('input', {
@@ -1018,6 +1276,15 @@ async function submitAdd(btn, { cat, cur, action }) {
   const holidayMode = S.prefs.mode === 'holiday';
   const hol = holidayMode ? activeHoliday() : null;
   if (holidayMode && !hol) { toast('No holiday is running.', 'err'); return; }
+  const sign0 = action === 'remove' ? -1 : 1;
+  const catName0 = cat === 'family' ? 'Family' : (S.members.find(m => m.usernameLower === cat)?.username || cat);
+  if (lowData()) {
+    addPending({ cat, catName: catName0, origAmount: sign0 * amt, origCur: cur });
+    S.addDraft = '';
+    toast(`Saved ${fmt(amt, cur)} for ${catName0} on this device (not synced yet)`, 'ok');
+    go('home');
+    return;
+  }
   const main = mainCur();
   let rate = 1;
   if (cur !== main) {
@@ -1069,7 +1336,11 @@ function viewSettings() {
   const parts = [h('div', { class: 'page-head' }, h('h2', null, 'Settings'))];
   parts.push(section('profile', '👤 Profile', ...profileSection(me)));
   parts.push(section('display', '🎨 Display', ...displaySection()));
-  if (!S.gid || me?.admin) parts.push(section('admin', '🛡️ Admin', ...adminSection(me)));
+  if (!S.gid || me?.admin) {
+    parts.push(section('admin', '🛡️ Admin', ...(lowData()
+      ? [h('p', { class: 'muted' }, 'Admin settings need a connection. Turn off low data mode (📴 in the top bar) to use them.')]
+      : adminSection(me))));
+  }
   return parts;
 }
 
@@ -1087,6 +1358,14 @@ function profileSection(me) {
           photo ? h('button', { class: 'btn small ghost', onclick: () => setPhoto(null) }, 'Remove') : null, file))),
   ];
   if (S.group?.code) out.push(h('p', null, 'Group code: ', h('code', { class: 'code' }, S.group.code), h('small', { class: 'muted' }, ' (share this to invite people)')));
+  if (lowData()) {
+    out[0].querySelectorAll('button').forEach(b => { b.disabled = true; });
+    const n = loadPending().length;
+    out.push(h('p', { class: 'muted' }, 'Changing your photo or password needs a connection. Turn off low data mode to do that.'),
+      n ? h('p', { class: 'hint warn' }, `You have ${n} unsynced entr${n === 1 ? 'y' : 'ies'}. They stay saved on this device if you log out.`) : null,
+      h('hr'), h('button', { class: 'btn danger-outline', onclick: () => fb.signOut(auth) }, 'Log out'));
+    return out;
+  }
   if (!S.gid) out.push(h('h4', null, 'Join a group'), joinForm());
 
   const cur = h('input', { type: 'password', autocomplete: 'current-password', required: true });
@@ -1172,6 +1451,7 @@ function adminSection(me) {
     h('div', { class: 'setting' }, h('span', null, 'Timezone', h('small', { class: 'muted block' }, 'Days roll over at 12 am here.')),
       timezoneSelect(g.timezone || BROWSER_TZ, z => update({ timezone: z }, `Timezone set to ${z}`))),
     h('div', { class: 'setting' }, h('span', null, 'Holiday mode', h('small', { class: 'muted block' }, hol ? `Running: ${hol.name} (since ${fmtShort(hol.start)})` : 'Not running')), holidayButton()),
+    resetSpendingControl(),
     h('h4', null, 'Members & permissions'),
     h('div', { class: 'table-scroll' }, h('table', { class: 'members' },
       h('thead', null, h('tr', null, h('th', null, 'Member'), h('th', null, 'Family access'), h('th', null, 'Admin'), h('th', null, 'Password'))),
@@ -1188,6 +1468,52 @@ function adminSection(me) {
       })))),
     h('p', { class: 'hint' }, 'Family access lets a member add to the Family category. Admins can add or remove funds in any category, start/end holidays and change these settings.'),
   ];
+}
+
+// Admin: delete all spending for today or this month (optionally one category).
+let resetPeriod = 'day';
+let resetCat = 'all';
+function resetSpendingControl() {
+  const cats = categories(S.yearEntries);
+  return h('div', { class: 'setting' },
+    h('span', null, 'Reset spending', h('small', { class: 'muted block' }, 'Deletes the entries. This can\'t be undone.')),
+    h('div', { class: 'row tight wrap' },
+      h('select', { 'aria-label': 'Period', style: 'width:auto', onchange: e => { resetPeriod = e.target.value; } },
+        h('option', { value: 'day', selected: resetPeriod === 'day' }, 'Today'),
+        h('option', { value: 'month', selected: resetPeriod === 'month' }, 'This month')),
+      h('select', { 'aria-label': 'Category', style: 'width:auto', onchange: e => { resetCat = e.target.value; } },
+        h('option', { value: 'all', selected: resetCat === 'all' }, 'All categories'),
+        cats.map(c => h('option', { value: c.key, selected: resetCat === c.key }, c.name))),
+      h('button', { class: 'btn danger-outline', onclick: resetSpending }, 'Reset…')));
+}
+
+async function resetSpending() {
+  if (!S.loaded.year) return toast('Still loading spending. Try again in a moment.', 'err');
+  const t = today();
+  const inPeriod = resetPeriod === 'day' ? e => e.day === t : e => e.month === t.slice(0, 7);
+  const list = S.yearEntries.filter(e => inPeriod(e) && (resetCat === 'all' || e.cat === resetCat));
+  const periodTxt = resetPeriod === 'day' ? `today (${fmtShort(t)})` : `this month (${fmtMonth(t.slice(0, 7))})`;
+  const catTxt = resetCat === 'all' ? 'all categories' : (categories(S.yearEntries).find(c => c.key === resetCat)?.name || resetCat);
+  if (!list.length) return toast(`No spending to reset for ${catTxt} ${periodTxt}.`);
+  const cur = mainCur();
+  const total = list.reduce((s, e) => s + (amountIn(e, cur) || 0), 0);
+  const ok = await ask({
+    title: 'Reset spending?',
+    message: h('div', { class: 'stack tight' },
+      h('p', null, `This deletes ${list.length} entr${list.length === 1 ? 'y' : 'ies'} (${fmt(total, cur)}) for `, h('b', null, catTxt), ` ${periodTxt}, including any holiday spending in that time.`),
+      h('p', { class: 'muted' }, "This can't be undone.")),
+    ok: `Delete ${list.length} entr${list.length === 1 ? 'y' : 'ies'}`, danger: true,
+  });
+  if (!ok) return;
+  try {
+    for (let i = 0; i < list.length; i += 400) {
+      const batch = fb.writeBatch(db);
+      list.slice(i, i + 400).forEach(e => batch.delete(fb.doc(entriesCol(), e.id)));
+      await batch.commit();
+    }
+    S.histCache = {};
+    toast(`Reset ${catTxt} ${periodTxt}`, 'ok');
+  } catch (e) { toast(errMsg(e), 'err'); }
 }
 
 async function updateMember(m, data, input) {
@@ -1282,13 +1608,13 @@ async function setupGroup(code, currency, timezone) {
 // ====================================================================
 // Boot
 // ====================================================================
-loadRates().then(r => { S.rates = r; onData(); });
-
 fb.onAuthStateChanged(auth, user => {
   if (user) {
     if (S.user?.uid !== user.uid) { endSession(); startSession(user); }
   } else {
     endSession();
+    S.prefs = mergePrefs(); // back to defaults on the login screen
+    fb.enableNetwork(db).catch(() => {}); // logging in needs the connection
     renderAuth();
   }
 });

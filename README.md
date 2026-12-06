@@ -21,9 +21,14 @@ A shared spending tracker. Each member's username is a spending category, plus a
 
 Firebase console → Firestore Database → **Rules** → paste the contents of `firestore.rules` → **Publish**.
 
+## Low data mode
+
+The 📶 button in the top bar turns on low data mode on that device. Only Home, Add and Settings are available. Nothing is sent to or received from the database: added spending is saved on the device, and Home shows how much hasn't synced yet. Pressing **Sync now** sends it (low data mode stays on), and turning low data mode off syncs automatically.
+
 ## How accounts work
 
 - Users sign up with a username, a password and, optionally, a group code.
 - Whoever sets up a code (Settings → Admin → Set up code) becomes that group's admin.
 - Admins control Family access and admin rights, start and end holidays, and set the main currency and timezone.
+- Admins can reset (delete) today's or this month's spending, for all categories or just one (Settings → Admin → Reset spending).
 - Forgotten password: an admin creates a one-time reset code (Settings → Admin → Members → Reset), and the member uses it under "Forgot password?" on the login screen.

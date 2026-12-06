@@ -131,9 +131,13 @@ export function searchCurrencies(query, favs = [], limit = 5, allowed = null) {
 const RATES_KEY = 'budget.rates';
 const RATES_TTL = 6 * 3600 * 1000;
 
+// Last downloaded rates, without using the network (for low data mode).
+export function cachedRates() {
+  try { return JSON.parse(localStorage.getItem(RATES_KEY) || 'null'); } catch { return null; }
+}
+
 export async function loadRates(force = false) {
-  let cached = null;
-  try { cached = JSON.parse(localStorage.getItem(RATES_KEY) || 'null'); } catch { /* ignore */ }
+  const cached = cachedRates();
   if (!force && cached && Date.now() - cached.fetched < RATES_TTL) return cached;
   try {
     const res = await fetch('https://open.er-api.com/v6/latest/USD');
