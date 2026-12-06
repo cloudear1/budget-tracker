@@ -1,0 +1,130 @@
+rules_version = '2';
+
+// Security rules for the Family Budget app.
+// Paste this whole file into Firebase console → Firestore Database → Rules → Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function groupPath(gid) { return /databases/$(database)/documents/groups/$(gid); }
+    function memberPath(gid, uid) { return /databases/$(database)/documents/groups/$(gid)/members/$(uid); }
+    function namePath(name) { return /databases/$(database)/documents/usernames/$(name); }
+    function resetPath(gid, id) { return /databases/$(database)/documents/groups/$(gid)/resets/$(id); }
+
+    function isMember(gid) { return signedIn() && exists(memberPath(gid, request.auth.uid)); }
+    function me(gid) { return get(memberPath(gid, request.auth.uid)).data; }
+    function isAdmin(gid) { return isMember(gid) && me(gid).admin == true; }
+    // The signed-in user owns this username (checked after the current batch is applied).
+    function ownsName(n) { return n is string && getAfter(namePath(n)).data.uid == request.auth.uid; }
+    function validName(n) { return n.matches('^[a-z0-9_-]{1,20}$') && !(n in ['family', 'total']); }
+
+    // A new account may take over a member's place with a reset code made by an admin.
+    function resetId(d) { return d.usernameLower + '_' + d.resetCode; }
+    function resetOk(gid, d) {
+      return d.resetCode is string && d.usernameLower is string
+        && exists(resetPath(gid, resetId(d)))
+        && get(resetPath(gid, resetId(d))).data.usernameLower == d.usernameLower
+        && get(resetPath(gid, resetId(d))).data.admin == d.admin
+        && get(resetPath(gid, resetId(d))).data.family == d.family;
+    }
+
+    // usernames/{lowercase name} → { uid, email, groupId }. Read before login to find the account.
+    match /usernames/{name} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn() && validName(name)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'groupId']);
+      // Owner updates their group when joining / setting up a group.
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email == resource.data.email;
+      // Password reset: the new account claims the name (its member doc is created in the same batch).
+      allow update: if signedIn() && resource.data.groupId is string
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.groupId == resource.data.groupId
+        && getAfter(memberPath(resource.data.groupId, request.auth.uid)).data.usernameLower == name;
+      allow delete: if false;
+    }
+
+    // Private profile + saved preferences.
+    match /users/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    // codes/{CODE} → { groupId }. Knowing a code lets you join its group.
+    match /codes/{code} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn() && code.matches('^[A-Z0-9]{4,12}$')
+        && getAfter(groupPath(request.resource.data.groupId)).data.code == code
+        && getAfter(memberPath(request.resource.data.groupId, request.auth.uid)).data.admin == true;
+      allow update: if false;
+      allow delete: if isAdmin(resource.data.groupId)
+        && getAfter(groupPath(resource.data.groupId)).data.code != code;
+    }
+
+    match /groups/{gid} {
+      allow read: if isMember(gid);
+      allow create: if signedIn() && request.resource.data.owner == request.auth.uid
+        && getAfter(memberPath(gid, request.auth.uid)).data.admin == true;
+      allow update: if isAdmin(gid)
+        || (isMember(gid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['years']));
+      allow delete: if false;
+
+      match /members/{uid} {
+        allow read: if isMember(gid);
+        // Founder (the person who sets up the code)
+        allow create: if signedIn() && uid == request.auth.uid
+          && !exists(groupPath(gid))
+          && getAfter(groupPath(gid)).data.owner == request.auth.uid
+          && ownsName(request.resource.data.usernameLower);
+        // Joining with the group's code
+        allow create: if signedIn() && uid == request.auth.uid
+          && request.resource.data.admin == false
+          && request.resource.data.family == false
+          && request.resource.data.joinCode == get(groupPath(gid)).data.code
+          && ownsName(request.resource.data.usernameLower);
+        // Rejoining with a password-reset code
+        allow create: if signedIn() && uid == request.auth.uid && resetOk(gid, request.resource.data);
+        // Admins change permissions; members may only change their own photo.
+        allow update: if isAdmin(gid)
+          || (signedIn() && uid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photo']));
+        // Admins remove members; a reset account removes the old account it replaces.
+        allow delete: if isAdmin(gid)
+          || (signedIn() && uid != request.auth.uid
+              && getAfter(memberPath(gid, request.auth.uid)).data.usernameLower == resource.data.usernameLower);
+      }
+
+      match /entries/{eid} {
+        allow read: if isMember(gid);
+        // Members add positive amounts to their own category (and Family if allowed).
+        // Admins can add or remove from any category.
+        allow create: if isMember(gid)
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.amount is number
+          && request.resource.data.day is string
+          && request.resource.data.year is int
+          && (isAdmin(gid)
+              || (request.resource.data.amount > 0
+                  && (request.resource.data.cat == me(gid).usernameLower
+                      || (request.resource.data.cat == 'family' && me(gid).family == true))));
+        allow update, delete: if isAdmin(gid);
+      }
+
+      match /holidays/{hid} {
+        allow read: if isMember(gid);
+        allow write: if isAdmin(gid);
+      }
+
+      // resets/{username_CODE}: one-time password reset codes made by an admin.
+      match /resets/{rid} {
+        allow get: if true;
+        allow list, create, update: if isAdmin(gid);
+        allow delete: if isAdmin(gid)
+          || (signedIn() && getAfter(memberPath(gid, request.auth.uid)).data.usernameLower == resource.data.usernameLower);
+      }
+    }
+  }
+}
