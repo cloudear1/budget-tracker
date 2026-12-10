@@ -568,10 +568,10 @@ function ensureEntryListeners() {
   if (S.holId !== hid) {
     S.holId = hid; S.holEntries = []; S.loaded.hol = !hid;
     if (hid) {
-      sub('g:hol', fb.onSnapshot(fb.query(entriesCol(), fb.where('holidayId', '==', hid)), snap => {
+      sub('g:holEntries', fb.onSnapshot(fb.query(entriesCol(), fb.where('holidayId', '==', hid)), snap => {
         S.holEntries = mapDocs(snap); S.loaded.hol = true; onData();
       }, e => toast(errMsg(e), 'err')));
-    } else unsubAll('g:hol');
+    } else if (S.unsubs['g:holEntries']) { S.unsubs['g:holEntries'](); delete S.unsubs['g:holEntries']; }
   }
 }
 
@@ -895,7 +895,7 @@ function renderView() {
   else if (!S.loaded.group || !S.loaded.members) content = h('div', { class: 'loading inline' }, h('div', { class: 'spinner' }));
   else if (!S.group || !myMember()) content = viewNotMember();
   else content = { home: viewHome, sheet: viewSheet, history: viewHistory, add: viewAdd }[S.tab]();
-  view.replaceChildren(...[content].flat());
+  view.replaceChildren(...[content].flat(Infinity).filter(Boolean));
 }
 
 // ====================================================================
@@ -1139,7 +1139,7 @@ function viewHistory() {
           h('span', { class: 'go' }, '›')))
           : h('p', { class: 'muted' }, `No holidays in ${y}.`));
     }
-    results.replaceChildren(...parts);
+    results.replaceChildren(...parts.flat(Infinity).filter(Boolean));
   };
   input.addEventListener('input', () => {
     S.hist.q = input.value.replace(/\D/g, '');
@@ -1162,7 +1162,8 @@ function viewHistorySheet() {
     const r = holidayEntries(hd.id);
     const head = h('div', { class: 'page-head row between wrap' },
       h('div', null, back, h('h2', null, hd.name), h('p', { class: 'muted' }, `${fmtShort(hd.start)} – ${hd.end ? fmtShort(hd.end) : 'now'} · holiday`)),
-      displayCurPicker());
+      h('div', { class: 'row wrap' }, displayCurPicker(),
+        amAdmin() ? h('button', { class: 'btn danger-outline', onclick: () => deleteHoliday(hd) }, '🗑 Delete holiday') : null));
     if (!r.data) return [head, status(r)];
     return [head, sheetTable({ rows: dayRows(hd.start, hd.end || today()), entries: r.data, rowKey: e => e.day, cur, scrollEnd: !hd.end })];
   }
@@ -1194,6 +1195,45 @@ function viewHistorySheet() {
   const entries = r.data.filter(e => e.month === month);
   const end = isNow ? minKey(monthEnd(month), today()) : monthEnd(month);
   return [head, sheetTable({ rows: dayRows(`${month}-01`, end), entries, rowKey: e => e.day, cur, scrollEnd: isNow })];
+}
+
+// Admin: delete a holiday and all spending recorded under it.
+async function deleteHoliday(hd) {
+  let list;
+  try {
+    const snap = await fb.getDocs(fb.query(entriesCol(), fb.where('holidayId', '==', hd.id)));
+    list = mapDocs(snap);
+  } catch (e) { toast(errMsg(e), 'err'); return; }
+  const cur = mainCur();
+  const total = list.reduce((s, e) => s + (amountIn(e, cur) || 0), 0);
+  const isActive = activeHoliday()?.id === hd.id;
+  const ok = await ask({
+    title: `Delete "${hd.name}"?`,
+    message: h('div', { class: 'stack tight' },
+      h('p', null, list.length
+        ? `This deletes the holiday and its ${list.length} entr${list.length === 1 ? 'y' : 'ies'} (${fmt(total, cur)}). They will also be removed from the yearly totals.`
+        : 'This holiday has no spending. Only the holiday itself will be deleted.'),
+      isActive ? h('p', null, 'It is running now, so holiday mode will end.') : null,
+      h('p', { class: 'muted' }, "This can't be undone.")),
+    ok: 'Delete holiday', danger: true,
+  });
+  if (!ok) return;
+  try {
+    for (let i = 0; i < list.length; i += 400) {
+      const batch = fb.writeBatch(db);
+      list.slice(i, i + 400).forEach(e => batch.delete(fb.doc(entriesCol(), e.id)));
+      await batch.commit();
+    }
+    const batch = fb.writeBatch(db);
+    batch.delete(fb.doc(db, 'groups', S.gid, 'holidays', hd.id));
+    if (isActive) batch.update(fb.doc(db, 'groups', S.gid), { activeHoliday: null });
+    await batch.commit();
+    S.histCache = {};
+    S.hist.sel = null;
+    if (isActive && S.prefs.mode === 'holiday') setPref('mode', 'yearly');
+    toast(`Deleted "${hd.name}"`, 'ok');
+    renderView();
+  } catch (e) { toast(errMsg(e), 'err'); }
 }
 
 // ====================================================================
