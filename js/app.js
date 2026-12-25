@@ -340,13 +340,90 @@ function entryList(list, cur, showCat = true) {
     const v = e.cur ? amountIn(e, cur) : null;
     const shown = v != null ? fmt(v, cur) : fmt(e.origAmount ?? e.amount, e.origCur || e.cur);
     const orig = e.origCur && e.origCur !== cur && v != null ? `paid ${fmt(e.origAmount, e.origCur)}` : null;
-    const meta = [showCat ? (e.catName || e.cat) : null, orig, e.byName ? `added by ${e.byName}` : null, entryTime(e) || null].filter(Boolean);
+    const meta = [showCat ? (e.catName || e.cat) : null, orig, e.byName ? `added by ${e.byName}` : null, entryTime(e) || null,
+      e.editedByName ? `edited by ${e.editedByName}` : null].filter(Boolean);
+    const canManage = e.id && e.cur && amAdmin() && !lowData();
     return h('li', null,
       h('div', { class: 'tx-main' },
         h('span', { class: 'tx-reason' }, e.reason || h('i', { class: 'muted' }, 'No reason given')),
         h('span', { class: `tx-amt ${(e.amount ?? e.origAmount) < 0 ? 'neg' : ''}` }, shown)),
-      meta.length ? h('div', { class: 'tx-meta muted' }, meta.join(' · ')) : null);
+      meta.length ? h('div', { class: 'tx-meta muted' }, meta.join(' · ')) : null,
+      canManage ? h('div', { class: 'tx-actions' },
+        h('button', { type: 'button', class: 'btn small', onclick: ev => { ev.stopPropagation(); editEntry(e); } }, '✎ Edit'),
+        h('button', { type: 'button', class: 'btn small danger-outline', onclick: ev => { ev.stopPropagation(); deleteEntry(e); } }, '🗑 Delete')) : null);
   }));
+}
+
+// ---- Admin: edit or delete one transaction ----
+async function deleteEntry(e) {
+  const ok = await ask({
+    title: 'Delete this transaction?',
+    message: h('div', { class: 'stack tight' },
+      h('p', null, h('b', null, e.reason || 'No reason given'), ` · ${e.catName || e.cat} · ${fmt(e.origAmount ?? e.amount, e.origCur || e.cur)} · ${fmtShort(e.day)}`),
+      h('p', { class: 'muted' }, "This can't be undone.")),
+    ok: 'Delete', danger: true,
+  });
+  if (!ok) return;
+  try {
+    await fb.deleteDoc(fb.doc(entriesCol(), e.id));
+    S.histCache = {};
+    toast('Transaction deleted', 'ok');
+    renderView();
+  } catch (err) { toast(errMsg(err), 'err'); }
+}
+
+function editEntry(e) {
+  const origCur = e.origCur || e.cur;
+  const origAmount = e.origAmount ?? e.amount;
+  const rate = e.rate || (e.origAmount ? e.amount / e.origAmount : 1);
+  const cats = [...categories([e]).map(c => ({ key: c.key, name: c.name }))];
+  const amtInput = h('input', { type: 'text', inputmode: 'decimal', value: String(Math.abs(origAmount)), required: true, autocomplete: 'off' });
+  const kind = h('select', null,
+    h('option', { value: 'add', selected: origAmount >= 0 }, 'Spending (adds funds)'),
+    h('option', { value: 'remove', selected: origAmount < 0 }, 'Removal (removes funds)'));
+  const reasonIn = h('input', { type: 'text', maxlength: 80, value: e.reason || '', required: true, placeholder: 'Reason' });
+  const catSel = h('select', null, cats.map(c => h('option', { value: c.key, selected: c.key === e.cat }, c.name)));
+  const msg = h('p', { class: 'form-msg' });
+  const saveBtn = h('button', { type: 'submit', class: 'btn primary' }, 'Save');
+  const dlg = h('dialog', { class: 'dlg' },
+    h('form', {
+      onsubmit: async ev => {
+        ev.preventDefault();
+        const amt = parseAmount(amtInput.value);
+        const reason = reasonIn.value.trim().slice(0, 80);
+        if (!(amt > 0)) { msg.textContent = 'Enter an amount above 0.'; msg.className = 'form-msg err'; return; }
+        if (!reason) { msg.textContent = 'Type a reason.'; msg.className = 'form-msg err'; return; }
+        const sign = kind.value === 'remove' ? -1 : 1;
+        const cat = catSel.value;
+        const catName = cats.find(c => c.key === cat)?.name || cat;
+        saveBtn.disabled = true;
+        try {
+          await fb.updateDoc(fb.doc(entriesCol(), e.id), {
+            origAmount: sign * amt, amount: round(sign * amt * rate), reason, cat, catName,
+            editedBy: S.user.uid, editedByName: myMember()?.username || '', editedAt: fb.serverTimestamp(),
+          });
+          S.histCache = {};
+          dlg.close();
+          toast('Transaction updated', 'ok');
+          renderView();
+        } catch (err) { msg.textContent = errMsg(err); msg.className = 'form-msg err'; saveBtn.disabled = false; }
+      },
+    },
+    h('h3', null, 'Edit transaction'),
+    h('p', { class: 'muted' }, `${fmtLong(e.day)}${e.byName ? ` · added by ${e.byName}` : ''}`),
+    field(`Amount (${origCur})`, amtInput, origCur !== e.cur ? `Converted to ${e.cur} at the original rate.` : null),
+    field('Type', kind),
+    field('Reason', reasonIn),
+    field('Category', catSel),
+    msg,
+    h('div', { class: 'row end' },
+      h('button', { type: 'button', class: 'btn ghost', onclick: () => dlg.close() }, 'Cancel'),
+      saveBtn)));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  amtInput.focus();
+  amtInput.select();
 }
 const detailRow = (colspan, content) => h('tr', { class: 'tx-row' }, h('td', { colspan }, h('div', { class: 'tx-wrap' }, content)));
 function toggleDetail(tr, key, colspan, build) {
