@@ -223,6 +223,21 @@ main { max-width: 960px; margin: 0 auto; padding: 1.25rem 1rem calc(6rem + env(s
 .sheet tr.clickable:hover th, .sheet tr.clickable:hover td { background: var(--surface-2); }
 .sheet .go { color: var(--muted); }
 .sheet-wrap.home .sheet td { font-size: 1.1rem; }
+
+/* Transaction dropdowns (reasons) */
+.sheet .chev { color: var(--muted); font-size: .8em; display: inline-block; transition: transform .15s; }
+.sheet tr.open .chev { transform: rotate(180deg); }
+.sheet tr.tx-row td { position: static; height: auto; padding: 0; text-align: left; white-space: normal; background: var(--surface-2); }
+.sheet tr.tx-row td .tx-wrap { position: sticky; left: 0; width: min(36rem, calc(100vw - 3rem)); padding: .35rem .9rem .6rem; }
+.sheet-wrap.home .sheet tr.tx-row td { font-size: 1rem; }
+.tx-list { list-style: none; margin: 0; padding: 0; }
+.tx-list li { padding: .45rem 0; border-bottom: 1px dashed var(--border); }
+.tx-list li:last-child { border-bottom: 0; }
+.tx-main { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; }
+.tx-reason { font-weight: 600; overflow-wrap: anywhere; }
+.tx-amt { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tx-amt.neg { color: var(--danger); }
+.tx-meta { font-size: .8rem; margin-top: .1rem; }
 .month-select { width: auto; min-width: 8rem; }
 
 /* ============ Currency picker ============ */

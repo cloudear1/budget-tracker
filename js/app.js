@@ -40,7 +40,7 @@ const S = {
   loaded: {}, rates: null, prefs: structuredClone(DEFAULT_PREFS), prefsFromDoc: false,
   unsubs: {}, year: null, holId: null, lastDay: null,
   tab: 'home', shell: false, pending: false,
-  addDraft: '', hist: { q: '', year: null, sel: null, month: null }, histCache: {},
+  addDraft: '', addReason: '', hist: { q: '', year: null, sel: null, month: null }, histCache: {},
   authView: 'login', authMsg: '', busy: false,
 };
 
@@ -296,13 +296,25 @@ function sheetTable({ rows, entries, rowKey, cur, firstHead = 'Day', onRow = nul
   let grand = 0;
   const cell = (v, cls = '') => h('td', { class: `${cls} ${v < 0 ? 'neg' : ''} ${v ? '' : 'zero'}` }, v ? fmt(v, cur) : '–');
 
-  const body = rows.map(r => {
+  const span = cols.length + 2;
+  const body = rows.flatMap(r => {
     const data = m.get(r.key) || {};
     let rowTot = 0;
     const tds = cols.map(c => { const v = data[c.key] || 0; rowTot += v; colTot[c.key] += v; return cell(v); });
     grand += rowTot;
-    return h('tr', { class: [onRow ? 'clickable' : '', r.current ? 'current' : ''].join(' '), onclick: onRow ? () => onRow(r) : null },
-      h('th', { scope: 'row' }, r.label, onRow ? h('span', { class: 'go' }, ' ›') : null), ...tds, cell(rowTot, 'tot'));
+    // Day rows open a dropdown of that day's transactions and their reasons.
+    const rowEntries = onRow ? [] : entries.filter(e => rowKey(e) === r.key);
+    const canOpen = rowEntries.length > 0;
+    const key = `sheet|${r.key}`;
+    const open = canOpen && expanded.has(key);
+    const build = () => entryList(rowEntries, cur);
+    const tr = h('tr', {
+      class: [onRow || canOpen ? 'clickable' : '', r.current ? 'current' : '', open ? 'open' : ''].join(' '),
+      onclick: onRow ? () => onRow(r) : canOpen ? ev => toggleDetail(ev.currentTarget, key, span, build) : null,
+      title: canOpen ? 'Show transactions' : null,
+    },
+    h('th', { scope: 'row' }, r.label, onRow ? h('span', { class: 'go' }, ' ›') : canOpen ? h('span', { class: 'chev' }, ' ▾') : null), ...tds, cell(rowTot, 'tot'));
+    return open ? [tr, detailRow(span, build())] : [tr];
   });
 
   const table = h('table', { class: 'sheet' },
@@ -313,6 +325,36 @@ function sheetTable({ rows, entries, rowKey, cur, firstHead = 'Day', onRow = nul
   if (scrollEnd) requestAnimationFrame(() => { wrap.scrollTop = wrap.scrollHeight; });
   return h('div', null, wrap,
     missing ? h('p', { class: 'hint warn' }, `${missing} entr${missing === 1 ? 'y' : 'ies'} can't be converted to ${cur} offline and aren't shown.`) : null);
+}
+
+// ---- Transaction dropdowns (each entry with its reason) ----
+const expanded = new Set(); // which dropdowns are open, kept while the data refreshes
+function entryTime(e) {
+  const d = e.at?.toDate?.();
+  return d ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', timeZone: tz() }) : '';
+}
+function entryList(list, cur, showCat = true) {
+  if (!list.length) return h('p', { class: 'muted' }, 'No transactions.');
+  const when = e => e.at?.toMillis?.() ?? e.addedOffline ?? e.addedAt ?? 0;
+  return h('ul', { class: 'tx-list' }, [...list].sort((a, b) => when(a) - when(b)).map(e => {
+    const v = e.cur ? amountIn(e, cur) : null;
+    const shown = v != null ? fmt(v, cur) : fmt(e.origAmount ?? e.amount, e.origCur || e.cur);
+    const orig = e.origCur && e.origCur !== cur && v != null ? `paid ${fmt(e.origAmount, e.origCur)}` : null;
+    const meta = [showCat ? (e.catName || e.cat) : null, orig, e.byName ? `added by ${e.byName}` : null, entryTime(e) || null].filter(Boolean);
+    return h('li', null,
+      h('div', { class: 'tx-main' },
+        h('span', { class: 'tx-reason' }, e.reason || h('i', { class: 'muted' }, 'No reason given')),
+        h('span', { class: `tx-amt ${(e.amount ?? e.origAmount) < 0 ? 'neg' : ''}` }, shown)),
+      meta.length ? h('div', { class: 'tx-meta muted' }, meta.join(' · ')) : null);
+  }));
+}
+const detailRow = (colspan, content) => h('tr', { class: 'tx-row' }, h('td', { colspan }, h('div', { class: 'tx-wrap' }, content)));
+function toggleDetail(tr, key, colspan, build) {
+  const next = tr.nextElementSibling;
+  if (next?.classList.contains('tx-row')) { next.remove(); expanded.delete(key); tr.classList.remove('open'); return; }
+  expanded.add(key);
+  tr.classList.add('open');
+  tr.after(detailRow(colspan, build()));
 }
 
 const dayRows = (from, to) => dayRange(from, to).map(k => ({ key: k, label: fmtDay(k), current: k === today() }));
@@ -521,7 +563,7 @@ function endSession() {
   unsubAll();
   Object.assign(S, {
     user: null, profile: null, gid: null, group: null, members: [], holidays: [], yearEntries: [], holEntries: [],
-    loaded: {}, year: null, holId: null, addDraft: '', hist: { q: '', year: null, sel: null, month: null }, histCache: {},
+    loaded: {}, year: null, holId: null, addDraft: '', addReason: '', hist: { q: '', year: null, sel: null, month: null }, histCache: {},
   });
 }
 
@@ -694,7 +736,7 @@ async function syncPending({ stayLow }) {
       const batch = fb.writeBatch(db);
       for (const { p, rate } of chunk) {
         batch.set(fb.doc(entriesCol(), p.id), {
-          cat: p.cat, catName: p.catName, amount: round(p.origAmount * rate), cur: main, origAmount: p.origAmount, origCur: p.origCur, rate,
+          cat: p.cat, catName: p.catName, amount: round(p.origAmount * rate), cur: main, origAmount: p.origAmount, origCur: p.origCur, rate, reason: p.reason || '',
           day: p.day, month: p.day.slice(0, 7), year: Number(p.day.slice(0, 4)), holidayId: p.holidayId || null,
           by: S.user.uid, byName: me?.username || S.profile?.username || '', at: fb.serverTimestamp(), addedOffline: p.addedAt,
         });
@@ -721,14 +763,14 @@ async function syncPending({ stayLow }) {
   }
 }
 
-function addPending({ cat, catName, origAmount, origCur }) {
+function addPending({ cat, catName, origAmount, origCur, reason }) {
   const main = mainCur();
   const rate = origCur === main ? 1 : convert(1, origCur, main, S.rates?.rates);
   const day = today();
   const hol = S.prefs.mode === 'holiday' ? activeHoliday() : null;
   const list = loadPending();
   list.push({
-    id: fb.doc(entriesCol()).id, gid: S.gid, cat, catName, origAmount, origCur,
+    id: fb.doc(entriesCol()).id, gid: S.gid, cat, catName, origAmount, origCur, reason: reason || '',
     rate: rate ?? null, rateBase: rate != null ? main : null,
     day, holidayId: hol?.id || null, holidayName: hol?.name || null, addedAt: Date.now(),
   });
@@ -781,7 +823,7 @@ function viewHomeLow() {
         h('small', { class: 'muted' }, `${list.length} entr${list.length === 1 ? 'y' : 'ies'} saved on this device · ${lastTxt}`)),
       h('details', { class: 'pending-list' }, h('summary', null, 'Show entries'),
         h('ul', null, [...list].reverse().map(p => h('li', null,
-          h('span', null, h('b', null, p.catName), h('small', { class: 'muted' }, ` ${fmtDay(p.day)}${p.holidayName ? ` · ${p.holidayName}` : ''}`)),
+          h('span', null, h('b', null, p.reason || p.catName), h('small', { class: 'muted block' }, `${p.reason ? `${p.catName} · ` : ''}${fmtDay(p.day)}${p.holidayName ? ` · ${p.holidayName}` : ''}`)),
           h('span', { class: p.origAmount < 0 ? 'neg' : '' }, fmt(p.origAmount, p.origCur)),
           h('button', { class: 'btn small ghost', title: 'Delete this entry', onclick: async () => { if (await ask({ title: 'Delete this entry?', message: `${p.catName}: ${fmt(p.origAmount, p.origCur)}. It hasn't been synced, so it will be gone for good.`, ok: 'Delete', danger: true })) remove(p.id); } }, '✕'))))),
       syncBtn,
@@ -1016,15 +1058,25 @@ function viewHome() {
   const data = m.get('today') || {};
   let total = 0;
   const me = myMember();
-  const rows = cols.map(c => {
+  const rows = cols.flatMap(c => {
     const v = data[c.key] || 0; total += v;
     const mem = S.members.find(x => x.usernameLower === c.key);
     const mine = c.key === me.usernameLower;
-    return h('tr', { class: mine ? 'mine' : '' },
-      h('th', { scope: 'row' }, h('span', { class: 'cat' },
-        c.key === 'family' ? h('span', { class: 'avatar fam' }, '👪') : avatar(c.name, mem?.photo, 'sm'),
-        c.name, mine ? h('small', { class: 'muted' }, ' (you)') : null)),
-      h('td', { class: `${v < 0 ? 'neg' : ''} ${v ? '' : 'zero'}` }, v ? fmt(v, cur) : '–'));
+    const catEntries = entries.filter(e => e.cat === c.key);
+    const key = `home|${c.key}|${t}`;
+    const open = catEntries.length > 0 && expanded.has(key);
+    const build = () => entryList(catEntries, cur, false);
+    const tr = h('tr', {
+      class: [mine ? 'mine' : '', catEntries.length ? 'clickable' : '', open ? 'open' : ''].join(' '),
+      onclick: catEntries.length ? ev => toggleDetail(ev.currentTarget, key, 2, build) : null,
+      title: catEntries.length ? 'Show transactions' : null,
+    },
+    h('th', { scope: 'row' }, h('span', { class: 'cat' },
+      c.key === 'family' ? h('span', { class: 'avatar fam' }, '👪') : avatar(c.name, mem?.photo, 'sm'),
+      c.name, mine ? h('small', { class: 'muted' }, ' (you)') : null,
+      catEntries.length ? h('span', { class: 'chev' }, ' ▾') : null)),
+    h('td', { class: `${v < 0 ? 'neg' : ''} ${v ? '' : 'zero'}` }, v ? fmt(v, cur) : '–'));
+    return open ? [tr, detailRow(2, build())] : [tr];
   });
 
   return [
@@ -1276,6 +1328,16 @@ function viewAdd() {
     class: 'amount-input', type: 'text', inputmode: 'decimal', placeholder: '0', value: S.addDraft, 'aria-label': 'Amount', autocomplete: 'off',
     oninput: e => { S.addDraft = e.target.value; updatePreview(); },
   });
+  // Reason (required). Suggestions come from your recent reasons.
+  const recent = [...new Set(S.yearEntries.filter(e => e.by === S.user.uid && e.reason)
+    .sort((a, b) => (b.at?.toMillis?.() ?? 0) - (a.at?.toMillis?.() ?? 0)).map(e => e.reason))].slice(0, 8);
+  const reasonIn = h('input', {
+    type: 'text', maxlength: 80, required: true, list: 'reasonSuggestions', autocomplete: 'off',
+    placeholder: 'e.g. Lunch, train tickets, souvenirs', value: S.addReason,
+    oninput: e => { S.addReason = e.target.value; },
+  });
+  const reasonField = field('Reason', h('div', null, reasonIn,
+    h('datalist', { id: 'reasonSuggestions' }, recent.map(r => h('option', { value: r })))));
   const symbol = h('span', { class: 'amount-cur' }, cur);
   const picker = currencyPicker({ value: cur, label: 'Currency', onChange: c => { setPref('addCur', c); renderView(); } });
 
@@ -1301,9 +1363,10 @@ function viewAdd() {
     h('div', { class: 'amount-box' }, symbol, amount),
     preview,
     h('div', { class: 'row center' }, picker),
+    reasonField,
     catSelect,
     h('div', { class: 'row end' },
-      h('button', { type: 'button', class: 'btn ghost xl', onclick: () => { S.addDraft = ''; go('home'); } }, 'Cancel'),
+      h('button', { type: 'button', class: 'btn ghost xl', onclick: () => { S.addDraft = ''; S.addReason = ''; go('home'); } }, 'Cancel'),
       submitBtn));
   updatePreview();
   requestAnimationFrame(() => { if (!isBusy() && window.matchMedia('(hover:hover)').matches) amount.focus(); });
@@ -1313,14 +1376,17 @@ function viewAdd() {
 async function submitAdd(btn, { cat, cur, action }) {
   const amt = parseAmount(S.addDraft);
   if (!(amt > 0)) { toast('Enter an amount above 0.', 'err'); return; }
+  const reason = (S.addReason || '').trim().slice(0, 80);
+  if (!reason) { toast('Type a reason for this spending.', 'err'); return; }
   const holidayMode = S.prefs.mode === 'holiday';
   const hol = holidayMode ? activeHoliday() : null;
   if (holidayMode && !hol) { toast('No holiday is running.', 'err'); return; }
   const sign0 = action === 'remove' ? -1 : 1;
   const catName0 = cat === 'family' ? 'Family' : (S.members.find(m => m.usernameLower === cat)?.username || cat);
   if (lowData()) {
-    addPending({ cat, catName: catName0, origAmount: sign0 * amt, origCur: cur });
+    addPending({ cat, catName: catName0, origAmount: sign0 * amt, origCur: cur, reason });
     S.addDraft = '';
+    S.addReason = '';
     toast(`Saved ${fmt(amt, cur)} for ${catName0} on this device (not synced yet)`, 'ok');
     go('home');
     return;
@@ -1341,13 +1407,14 @@ async function submitAdd(btn, { cat, cur, action }) {
   try {
     const batch = fb.writeBatch(db);
     batch.set(fb.doc(entriesCol()), {
-      cat, catName, amount: round(sign * amt * rate), cur: main, origAmount: sign * amt, origCur: cur, rate,
+      cat, catName, amount: round(sign * amt * rate), cur: main, origAmount: sign * amt, origCur: cur, rate, reason,
       day, month: day.slice(0, 7), year, holidayId: hol?.id || null,
       by: S.user.uid, byName: myMember()?.username || '', at: fb.serverTimestamp(),
     });
     if (!(S.group.years || []).includes(year)) batch.update(fb.doc(db, 'groups', S.gid), { years: fb.arrayUnion(year) });
     await batch.commit();
     S.addDraft = '';
+    S.addReason = '';
     toast(`${sign < 0 ? 'Removed' : 'Added'} ${fmt(amt, cur)} ${sign < 0 ? 'from' : 'to'} ${catName}`, 'ok');
     go('home');
   } catch (e) {
